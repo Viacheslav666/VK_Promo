@@ -1,3 +1,5 @@
+import type { CheckedDraft } from './payload.ts';
+
 /**
  * Isolated transport for the eventual authenticated endpoint. Not wired to the form.
  * A later integration PR must import the frozen server contract and supply an
@@ -46,4 +48,18 @@ export function selectRequestKey(
 ): { fingerprint: string; key: string } {
   return previous?.fingerprint === normalizedPayload ? previous
     : { fingerprint: normalizedPayload, key: generate() };
+}
+
+// Keep local date inputs out of the wire body. Only the normalized UTC period crosses the boundary.
+export function createPostBody(draft: CheckedDraft) {
+  return {
+    workspace_id: draft.workspaceId,
+    format: 'post',
+    object_url: draft.objectUrl,
+    budget_minor: draft.budgetMinor,
+    currency: 'RUB',
+    period: draft.period,
+    authority_confirmed: draft.authorityConfirmed,
+    comment: draft.comment,
+  } as const;
 }

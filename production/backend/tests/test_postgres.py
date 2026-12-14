@@ -78,20 +78,40 @@ class PostgresTests(unittest.TestCase):
                 (cls.ws, cls.viewer, "viewer"), (cls.ws2, cls.other, "owner"),
             ):
                 conn.execute("INSERT INTO vk_promo.workspace_members VALUES (%s,%s,%s)", (workspace, actor, role))
+            from hashlib import sha256
+            from psycopg.types.json import Jsonb
+            cls.legacy_id = uuid4()
+            conn.execute(
+                "INSERT INTO vk_promo.promotion_requests(id, workspace_id, created_by, canonical_post_id, budget_minor) "
+                "VALUES (%s,%s,%s,%s,%s)", (cls.legacy_id, cls.ws, cls.owner, "wall-123_488", 12300)
+            )
+            conn.execute(
+                "INSERT INTO vk_promo.request_idempotency "
+                "(workspace_id,actor_id,key,request_hash,request_id,response) VALUES (%s,%s,%s,%s,%s,%s)",
+                (cls.ws, cls.owner, "receipt-test-legacy", sha256(b"wall-123_488:12300").hexdigest(),
+                 cls.legacy_id, Jsonb({"id": str(cls.legacy_id)})),
+            )
+            conn.execute((Path(__file__).parents[1] / "migrations/0002_request_payload.sql").read_text())
         cls.admin_dsn = admin_dsn
         cls.runtime_dsn = make_conninfo(admin_dsn, user="vk_promo_ci", password=runtime_secret)
         cls.repo = RequestRepository(cls.runtime_dsn)
+
+    @staticmethod
+    def _create(repo, *args, **changes):
+        return repo.create(*args, **({"starts_at": "2026-12-15T10:00:00Z",
+                                       "ends_at": "2026-12-16T10:00:00Z",
+                                       "authority_confirmed": True} | changes))
 
     def test_idempotency_dedup_and_replay_conflict(self):
         scope = TrustedContext(self.owner, self.ws)
         post = "https://vk.com/wall-123_400"
         with ThreadPoolExecutor(max_workers=8) as pool:
-            rows = list(pool.map(lambda _: self.repo.create(scope, "receipt-test-repeat", post, 12000), range(20)))
+            rows = list(pool.map(lambda _: self._create(self.repo, scope, "receipt-test-repeat", post, 12000), range(20)))
         self.assertEqual(1, len({r["id"] for r in rows}))
         self.assertTrue(all(r == rows[0] for r in rows))
         self.assertEqual("awaiting_payment", rows[0]["status"])
         independent_repo = RequestRepository(self.runtime_dsn)
-        self.assertEqual(independent_repo.create(scope, "receipt-test-repeat", post, 12000), rows[0])
+        self.assertEqual(self._create(independent_repo, scope, "receipt-test-repeat", post, 12000), rows[0])
         with independent_repo._connect() as conn:
             independent_repo._set_scope(conn, scope)
             events = conn.execute(
@@ -100,11 +120,39 @@ class PostgresTests(unittest.TestCase):
             ).fetchall()
         self.assertEqual(events, [{"request_version": 1, "event_type": "created", "to_status": "awaiting_payment"}])
         with self.assertRaises(RequestError) as caught:
-            self.repo.create(scope, "receipt-test-repeat", post, 12001)
+            self._create(self.repo, scope, "receipt-test-repeat", post, 12001)
         self.assertEqual(caught.exception.code, "idempotency_conflict")
         with self.assertRaises(RequestError) as caught:
-            self.repo.create(TrustedContext(self.manager, self.ws), "receipt-test-another", post, 12000)
+            self._create(self.repo, TrustedContext(self.manager, self.ws), "receipt-test-another", post, 12000)
         self.assertEqual(caught.exception.code, "active_duplicate")
+
+    def test_round_trip_payload_and_key_conflicts(self):
+        scope = TrustedContext(self.owner, self.ws)
+        post = "https://vk.com/wall-123_487"
+        key = "receipt-test-payload"
+        result = self._create(self.repo, scope, key, post, 12000, comment=" \r\nfirst\rsecond\t")
+        self.assertEqual(result["comment"], "first\nsecond")
+        self.assertIs(result["authority_confirmed"], True)
+        self.assertEqual(result["format"], "post")
+        self.assertEqual(result["period"], {"starts_at":"2026-12-15T10:00:00Z", "ends_at":"2026-12-16T10:00:00Z"})
+        self.assertEqual(self.repo.get(scope, UUID(result["id"])), result)
+        self.assertEqual(self._create(self.repo, scope, key, post, 12000, comment="first\nsecond",
+                                      starts_at="2026-12-15T10:00:00.000000Z"), result)
+        for changes in ({"ends_at": "2026-12-17T10:00:00Z", "comment": "first\nsecond"}, {"comment": "changed"}):
+            with self.assertRaises(RequestError) as caught:
+                self._create(self.repo, scope, key, post, 12000, **changes)
+            self.assertEqual(caught.exception.code, "idempotency_conflict")
+
+    def test_legacy_migration_preserves_unknowns_and_refuses_unsafe_replay(self):
+        scope = TrustedContext(self.owner, self.ws)
+        legacy = self.repo.get(scope, self.legacy_id)
+        self.assertIsNone(legacy["period"])
+        self.assertEqual(legacy["format"], "post")
+        self.assertIsNone(legacy["authority_confirmed"])
+        self.assertIsNone(legacy["comment"])
+        with self.assertRaises(RequestError) as caught:
+            self._create(self.repo, scope, "receipt-test-legacy", "https://vk.com/wall-123_488", 12300)
+        self.assertEqual((caught.exception.code, caught.exception.http_status), ("idempotency_conflict", 409))
 
     def test_workspace_isolation_and_read_only_viewer(self):
         first = TrustedContext(self.manager, self.ws)
@@ -112,8 +160,8 @@ class PostgresTests(unittest.TestCase):
         viewer = TrustedContext(self.viewer, self.ws)
         confused = TrustedContext(self.other, self.ws)
         post = "https://vk.com/wall-123_401"
-        row = self.repo.create(first, "receipt-test-create", post, 15000)
-        another = self.repo.create(second, "receipt-test-create", post, 15000)
+        row = self._create(self.repo, first, "receipt-test-create", post, 15000)
+        another = self._create(self.repo, second, "receipt-test-create", post, 15000)
         self.assertNotEqual(row["id"], another["id"])
         self.assertEqual(self.repo.get(viewer, UUID(row["id"])), row)
         for scope in (second, confused):
@@ -122,7 +170,7 @@ class PostgresTests(unittest.TestCase):
             self.assertEqual(caught.exception.http_status, 404)
         for scope in (viewer, confused):
             with self.subTest(scope=scope), self.assertRaises(RequestError) as caught:
-                self.repo.create(scope, "receipt-test-blocked", "https://vk.com/wall-123_402", 15000)
+                self._create(self.repo, scope, "receipt-test-blocked", "https://vk.com/wall-123_402", 15000)
             self.assertEqual(caught.exception.http_status, 403)
 
     def test_migration_owner_dsn_is_refused_by_repository(self):
@@ -135,7 +183,7 @@ class PostgresTests(unittest.TestCase):
         from psycopg.errors import InsufficientPrivilege
 
         scope = TrustedContext(self.manager, self.ws)
-        self.repo.create(scope, "receipt-test-direct", "https://vk.com/wall-123_403", 20000)
+        self._create(self.repo, scope, "receipt-test-direct", "https://vk.com/wall-123_403", 20000)
         with psycopg.connect(self.runtime_dsn, autocommit=True) as conn:
             query = "SELECT DISTINCT workspace_id FROM vk_promo.promotion_requests"
             self.assertEqual(conn.execute(query).fetchall(), [])

@@ -14,8 +14,9 @@ export type CheckedDraft = {
   budgetMinor: number;
   start: string;
   end: string;
+  period: { starts_at: string; ends_at: string };
   authorityConfirmed: true;
-  comment: string;
+  comment: string | null;
 };
 
 export type Validation = { ok: true; draft: CheckedDraft } |
@@ -27,6 +28,31 @@ function calendarDate(value: string) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
   const parsed = new Date(value + 'T00:00:00.000Z');
   return Number.isFinite(parsed.valueOf()) && parsed.toISOString().slice(0, 10) === value;
+}
+
+const moscowClock = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'Europe/Moscow', calendar: 'iso8601', numberingSystem: 'latn',
+  year: 'numeric', month: '2-digit', day: '2-digit',
+  hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+});
+
+function localMoscowTime(instant: number): number {
+  const values = Object.fromEntries(moscowClock.formatToParts(instant).map(part => [part.type, part.value]));
+  return Date.parse(`${values.year.padStart(4, '0')}-${values.month}-${values.day}T${values.hour}:${values.minute}:${values.second}Z`);
+}
+
+function moscowBoundary(day: string, nextDay: boolean): string | null {
+  const midnight = new Date(day + 'T00:00:00Z');
+  if (nextDay) midnight.setUTCDate(midnight.getUTCDate() + 1);
+  if (midnight.getUTCFullYear() > 9999 || midnight.getUTCFullYear() < 1) return null;
+  const wall = midnight.valueOf();
+  const dayMs = 86_400_000;
+  const candidates = [-dayMs, 0, dayMs].map(delta => {
+    const probe = wall + delta;
+    return wall - (localMoscowTime(probe) - probe);
+  }).filter(instant => localMoscowTime(instant) === wall);
+  // A repeated midnight uses its first instant; a missing midnight fails closed.
+  return candidates.length ? new Date(Math.min(...candidates)).toISOString() : null;
 }
 
 export function checkDraft(input: Draft): Validation {
@@ -46,11 +72,14 @@ export function checkDraft(input: Draft): Validation {
   } else if (budgetMinor < 10_000 || budgetMinor > 10_000_000) {
     fields.rubles = 'Укажите бюджет от 100 до 100 000 ₽.';
   }
-  if (!calendarDate(input.start)) fields.start = 'Укажите дату начала.';
-  if (!calendarDate(input.end) || input.end < input.start) fields.end = 'Укажите дату не раньше начала.';
+  const startsAt = calendarDate(input.start) ? moscowBoundary(input.start, false) : null;
+  const endsAt = calendarDate(input.end) ? moscowBoundary(input.end, true) : null;
+  if (!startsAt) fields.start = 'Укажите допустимую дату начала.';
+  if (!endsAt || input.end < input.start) fields.end = 'Укажите дату не раньше начала.';
   if (!input.authorityConfirmed) fields.authorityConfirmed = 'Подтвердите полномочия для тестового примера.';
-  const comment = input.comment.trim();
+  const comment = input.comment.replace(/\r\n?/g, '\n').replace(/^[ \t\n]+|[ \t\n]+$/g, '');
+  if (/[\u0000\uD800-\uDFFF]/u.test(comment)) fields.comment = 'Комментарий содержит недопустимый символ.';
   if ([...comment].length > 500) fields.comment = 'Сократите комментарий до 500 символов.';
-  if (Object.keys(fields).length) return { ok: false, fields };
-  return { ok: true, draft: { workspaceId, objectUrl, budgetMinor, start: input.start, end: input.end, authorityConfirmed: true, comment } };
+  if (Object.keys(fields).length || !startsAt || !endsAt) return { ok: false, fields };
+  return { ok: true, draft: { workspaceId, objectUrl, budgetMinor, start: input.start, end: input.end, period: { starts_at: startsAt, ends_at: endsAt }, authorityConfirmed: true, comment: comment || null } };
 }

@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import datetime
 import re
 from dataclasses import dataclass
 from os import environ
 from uuid import UUID, uuid4
 
 _URL = re.compile(r"https://vk[.]com/(wall-[1-9][0-9]{0,18}_[1-9][0-9]{0,18})")
+_UTC_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.][0-9]{1,6})?Z")
 _KEY = re.compile(r"[A-Za-z0-9_.:-]{16,128}")
 
 
@@ -31,17 +33,46 @@ class Intake:
     canonical_post_id: str
     budget_minor: int
 
+    starts_at: datetime
+    ends_at: datetime
+    authority_confirmed: bool
+    comment: str | None
+
     @classmethod
-    def validate(cls, object_url: str, budget_minor: int) -> Intake:
+    def validate(cls, object_url: str, budget_minor: int, starts_at: str, ends_at: str,
+                 authority_confirmed: bool, comment: str | None = None) -> Intake:
         if not isinstance(object_url, str) or len(object_url) > 128 or not (post := _URL.fullmatch(object_url)):
             raise RequestError("invalid_object_url", 422)
         if type(budget_minor) is not int or not 10_000 <= budget_minor <= 10_000_000:
             raise RequestError("invalid_budget", 422)
-        return cls(post[1], budget_minor)
+        try:
+            if not all(isinstance(t, str) and _UTC_TIME.fullmatch(t) for t in (starts_at, ends_at)):
+                raise ValueError
+            starts, ends = map(datetime.fromisoformat, (starts_at, ends_at))
+            if starts >= ends:
+                raise ValueError
+        except ValueError as error:
+            raise RequestError("invalid_period", 422) from error
+        if authority_confirmed is not True:
+            raise RequestError("authority_confirmation_required", 422)
+        if comment is not None:
+            if not isinstance(comment, str) or "\x00" in comment or any(0xD800 <= ord(c) <= 0xDFFF for c in comment):
+                raise RequestError("invalid_comment", 422)
+            comment = comment.replace("\r\n", "\n").replace("\r", "\n").strip(" \t\n") or None
+            if comment is not None and len(comment) > 500:
+                raise RequestError("invalid_comment", 422)
+        return cls(post[1], budget_minor, starts, ends, True, comment)
 
     def fingerprint(self) -> str:
-        # Receipt covers the entire request body accepted by this increment.
-        return hashlib.sha256(f"{self.canonical_post_id}:{self.budget_minor}".encode()).hexdigest()
+        # The schema prefix prevents legacy receipts from silently matching.
+        normalized = [2, "post", "RUB", self.canonical_post_id, self.budget_minor, _utc(self.starts_at),
+                      _utc(self.ends_at), self.authority_confirmed, self.comment]
+        return hashlib.sha256(json.dumps(normalized, separators=(",", ":")).encode()).hexdigest()
+
+
+def _utc(value: datetime) -> str:
+    from datetime import UTC
+    return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
 class RequestRepository:
@@ -84,13 +115,14 @@ class RequestRepository:
             (str(scope.actor_id), str(scope.workspace_id)),
         )
 
-    def create(self, scope: TrustedContext, key: str, object_url: str, budget_minor: int) -> dict:
+    def create(self, scope: TrustedContext, key: str, object_url: str, budget_minor: int, *,
+               starts_at: str, ends_at: str, authority_confirmed: bool, comment: str | None = None) -> dict:
         from psycopg.errors import InsufficientPrivilege, UniqueViolation
         from psycopg.types.json import Jsonb
 
         if not isinstance(key, str) or not _KEY.fullmatch(key):
             raise RequestError("invalid_idempotency_key", 422)
-        data = Intake.validate(object_url, budget_minor)
+        data = Intake.validate(object_url, budget_minor, starts_at, ends_at, authority_confirmed, comment)
         fingerprint = data.fingerprint()
         lock_key = f"vk-promo:create:{scope.workspace_id}:{scope.actor_id}:{key}"
         try:
@@ -116,10 +148,11 @@ class RequestRepository:
                     return receipt["response"]
                 row = conn.execute(
                     "INSERT INTO vk_promo.promotion_requests"
-                    "(id, workspace_id, created_by, canonical_post_id, budget_minor) "
-                    "VALUES (%s, %s, %s, %s, %s) "
-                    "RETURNING id, workspace_id, canonical_post_id, budget_minor, currency, status, version, created_at",
-                    (uuid4(), scope.workspace_id, scope.actor_id, data.canonical_post_id, data.budget_minor),
+                    "(id, workspace_id, created_by, canonical_post_id, budget_minor, starts_at, ends_at, authority_confirmed, comment) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                    "RETURNING id, workspace_id, canonical_post_id, budget_minor, currency, status, version, created_at, starts_at, ends_at, authority_confirmed, comment",
+                    (uuid4(), scope.workspace_id, scope.actor_id, data.canonical_post_id, data.budget_minor, data.starts_at, data.ends_at,
+                     data.authority_confirmed, data.comment),
                 ).fetchone()
                 result = _serialize(row)
                 conn.execute(
@@ -139,7 +172,7 @@ class RequestRepository:
         with self._connect() as conn:
             self._set_scope(conn, scope)
             row = conn.execute(
-                "SELECT id, workspace_id, canonical_post_id, budget_minor, currency, status, version, created_at "
+                "SELECT id, workspace_id, canonical_post_id, budget_minor, currency, status, version, created_at, starts_at, ends_at, authority_confirmed, comment "
                 "FROM vk_promo.promotion_requests WHERE workspace_id=%s AND id=%s",
                 (scope.workspace_id, request_id),
             ).fetchone()
@@ -149,11 +182,13 @@ class RequestRepository:
 
 
 def _serialize(row: dict) -> dict:
-    from datetime import UTC
-
+    row = dict(row)
+    starts, ends = row.pop("starts_at"), row.pop("ends_at")
     return {
         **row,
+        "format": "post",
+        "period": {"starts_at": _utc(starts), "ends_at": _utc(ends)} if starts is not None else None,
         "id": str(row["id"]),
         "workspace_id": str(row["workspace_id"]),
-        "created_at": row["created_at"].astimezone(UTC).isoformat(),
+        "created_at": _utc(row["created_at"]),
     }

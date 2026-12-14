@@ -53,14 +53,14 @@ function App() {
         {fields.rubles && <p className="error" id="error-rubles">{fields.rubles}</p>}
         <div className="dates">
           <div>
-            <label htmlFor="start">Начало периода</label>
+            <label htmlFor="start">Начало периода (МСК)</label>
             <input id="start" type="date" required aria-invalid={Boolean(fields.start)}
               aria-describedby={fields.start ? 'error-start' : undefined}
               value={values.start} onChange={event => change('start', event.target.value)} />
             {fields.start && <p className="error" id="error-start">{fields.start}</p>}
           </div>
           <div>
-            <label htmlFor="end">Конец периода</label>
+            <label htmlFor="end">Конец периода включительно (МСК)</label>
             <input id="end" type="date" required aria-invalid={Boolean(fields.end)}
               aria-describedby={fields.end ? 'error-end' : undefined}
               value={values.end} onChange={event => change('end', event.target.value)} />

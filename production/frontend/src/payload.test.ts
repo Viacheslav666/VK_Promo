@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { checkDraft } from './payload.ts';
-import { postRequest, selectRequestKey } from './transport.ts';
+import { createPostBody, postRequest, selectRequestKey } from './transport.ts';
 
 const key = 'key-standard-0001';
 const valid = {workspaceId: '4fa25c73-a2c7-4a05-ac24-af4cbf99a077', objectUrl: 'https://vk.com/wall-123_456',
@@ -76,4 +76,48 @@ test('request keys accept only 16–128 allowed ASCII characters', async () => {
   for (const invalidKey of ['A'.repeat(15), 'A'.repeat(129), 'A'.repeat(16) + ' ', 'A'.repeat(16) + 'é', 'A'.repeat(16) + '\n', 'A'.repeat(16) + '/']) {
     await assert.rejects(postRequest({}, invalidKey, guard, neverFetch));
   }
+});
+
+test('Moscow same-day, leap month and year boundaries map to UTC end exclusive', () => {
+  for (const [day, expected] of [
+    ['2028-02-29', {starts_at: '2028-02-28T21:00:00.000Z', ends_at: '2028-02-29T21:00:00.000Z'}],
+    ['2026-12-31', {starts_at: '2026-12-30T21:00:00.000Z', ends_at: '2026-12-31T21:00:00.000Z'}],
+    ['2012-01-15', {starts_at: '2012-01-14T20:00:00.000Z', ends_at: '2012-01-15T20:00:00.000Z'}],
+  ] as const) {
+    const result = checkDraft({...valid, start: day, end: day});
+    assert.ok(result.ok);
+    assert.deepEqual(result.draft.period, expected);
+  }
+});
+
+test('comments normalize only ASCII edge whitespace and line endings, reject NUL', () => {
+  const result = checkDraft({...valid, comment: ' \t\r\nA\rB\r\nC\u00a0  '});
+  assert.ok(result.ok);
+  const blank = checkDraft({...valid, comment: ' '});
+  assert.ok(blank.ok);
+  assert.equal(blank.draft.comment, null);
+  assert.equal(result.draft.comment, 'A\nB\nC\u00a0');
+  assert.ok(!checkDraft({...valid, comment: 'A\0B'}).ok);
+});
+
+test('wire serializer includes UTC timestamps and canonical null, not browser calendar fields', () => {
+  const validated = checkDraft({...valid, start: '2026-12-31', end: '2026-12-31', comment: '  '});
+  assert.ok(validated.ok);
+  assert.deepEqual(createPostBody(validated.draft), {
+    workspace_id: valid.workspaceId,
+    format: 'post',
+    object_url: valid.objectUrl,
+    budget_minor: 123401,
+    currency: 'RUB',
+    period: {starts_at: '2026-12-30T21:00:00.000Z', ends_at: '2026-12-31T21:00:00.000Z'},
+    authority_confirmed: true,
+    comment: null,
+  });
+});
+
+test('comments reject unpaired surrogate code units but accept astral scalar values', () => {
+  assert.ok(!checkDraft({...valid, comment: '\uD800'}).ok);
+  assert.ok(!checkDraft({...valid, comment: '\uDC00'}).ok);
+  assert.ok(checkDraft({...valid, comment: '🧪'.repeat(500)}).ok);
+  assert.ok(!checkDraft({...valid, comment: '🧪'.repeat(501)}).ok);
 });

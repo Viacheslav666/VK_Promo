@@ -14,7 +14,7 @@ membership and applies row-level security using transaction-local settings.
   idempotency receipts. The event, request and receipt commit together.
 - Creates only `awaiting_payment`; no mutation endpoint, charge, real campaign,
   worker, ad platform access or database fallback.
-- `create(scope, key, object_url, budget_minor)` and `get(scope, request_id)`.
+- `create(scope, key, object_url, budget_minor, starts_at=..., ends_at=..., authority_confirmed=True, comment=None)` and `get(scope, request_id)`.
   Same key and normalized body replay the immutable initial response. A changed
   body or separate request for an already active community post returns 409.
 - A single owner is enforced *at most*; the future workspace-provisioning
@@ -54,3 +54,10 @@ documented OpenAPI with integration coverage, production-sized load tests,
 review of migration ownership and connections, funded-request transaction
 and ledger/audit design. No payment, provider or advertising activation
 until design approval and authorized test-mode integrations.
+
+Migration 0002 adds required UTC-Z period and authority attestation for new
+requests. The existing creator ID and creation instant are first-version attestation evidence. Existing
+unknown values stay NULL and old receipts remain unmodified; callers attempting
+to replay a legacy create key get 409, not an unsafe second create or a guessed
+payload. A calendar date selection is converted from Europe/Moscow at the
+client boundary; the database persists exact UTC instants.
